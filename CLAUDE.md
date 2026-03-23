@@ -45,8 +45,8 @@ make image    # Build Docker image
 
 ## CI/CD
 
-GitLab CI pipeline (`.gitlab-ci.yml`) with stages: lint, test, build, docker.
-Docker images are pushed to GitLab Container Registry on master commits and tags.
+GitHub Actions pipeline (`.github/workflows/ci.yml`) with jobs: lint, test, build, docker.
+Docker images are pushed to GitHub Container Registry (ghcr.io) on master pushes and tags.
 
 ## Key Dependencies
 
