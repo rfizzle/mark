@@ -62,6 +62,7 @@ func RunMark(ctx context.Context, cmd *cli.Command) error {
 		CompileOnly:     cmd.Bool("compile-only"),
 		DryRun:          cmd.Bool("dry-run"),
 		ContinueOnError: cmd.Bool("continue-on-error"),
+		StrictLinks:     cmd.Bool("strict-links"),
 		CI:              cmd.Bool("ci"),
 
 		Space:                    cmd.String("space"),

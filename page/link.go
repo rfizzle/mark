@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,6 +30,37 @@ type markdownLink struct {
 	hash     string
 }
 
+type unresolvedLink struct {
+	target string
+	reason string
+}
+
+var (
+	// Matches absolute URLs such as https://, mailto: (2+ char scheme, so a
+	// Windows drive letter is not a scheme) and protocol-relative targets.
+	absoluteURLRe = regexp.MustCompile(`^(?:[a-zA-Z][a-zA-Z0-9+.-]+:|//)`)
+
+	// Matches markdown links and inline images.
+	// Group 1: optional leading "!" (image syntax, skipped by the caller)
+	// Group 2: link text
+	// Group 3: full link target (path + optional hash)
+	// Group 4: file path portion
+	// Group 5: hash portion
+	// Link text allows backslash escapes and two levels of nested brackets.
+	linkRe = regexp.MustCompile(
+		`(!?)\[(` + linkTextRe + `)\]\(` + `(([^\)#]+)?#?([^\)]+)?)` + `\)`,
+	)
+
+	// A blank line ends a paragraph, so it cannot be part of link text.
+	blankLineRe = regexp.MustCompile(`\n[ \t\r]*\n`)
+)
+
+const (
+	linkTextChar   = `\\.|[^\[\]\\]`
+	linkTextNested = `\[(?:` + linkTextChar + `|\[(?:` + linkTextChar + `)*\])*\]`
+	linkTextRe     = `(?:` + linkTextChar + `|` + linkTextNested + `)*`
+)
+
 func ResolveRelativeLinks(
 	api *confluence.API,
 	meta *metadata.Meta,
@@ -39,6 +71,8 @@ func ResolveRelativeLinks(
 	titleFromFilename bool,
 	parents []string,
 	titleAppendGeneratedHash bool,
+	sourceFile string,
+	strictLinks bool,
 ) ([]LinkSubstitution, error) {
 	matches := parseLinks(string(markdown))
 
@@ -50,7 +84,16 @@ func ResolveRelativeLinks(
 	}
 
 	links := []LinkSubstitution{}
+	unresolved := []unresolvedLink{}
+	// SubstituteLinks replaces every occurrence of a target, so a repeated
+	// target needs resolving, and reporting, only once.
+	seen := map[string]bool{}
 	for _, match := range matches {
+		if seen[match.full] {
+			continue
+		}
+		seen[match.full] = true
+
 		log.Tracef(
 			nil,
 			"found a relative link: full=%s filename=%s hash=%s",
@@ -58,12 +101,27 @@ func ResolveRelativeLinks(
 			match.filename,
 			match.hash,
 		)
-		resolved, err := resolveLink(api, base, match, spaceForLinks, titleFromH1, titleFromFilename, parents, titleAppendGeneratedHash)
+
+		if absoluteURLRe.MatchString(match.full) {
+			continue
+		}
+
+		resolved, reason, err := resolveLink(api, base, match, spaceForLinks, titleFromH1, titleFromFilename, parents, titleAppendGeneratedHash)
 		if err != nil {
 			return nil, karma.Format(err, "resolve link: %q", match.full)
 		}
 
 		if resolved == "" {
+			if reason != "" && isMarkdownTarget(match.filename) {
+				log.Warningf(
+					nil,
+					"%s: unable to resolve relative link %q: %s",
+					sourceFile,
+					match.full,
+					reason,
+				)
+				unresolved = append(unresolved, unresolvedLink{target: match.full, reason: reason})
+			}
 			continue
 		}
 
@@ -73,9 +131,34 @@ func ResolveRelativeLinks(
 		})
 	}
 
+	if strictLinks && len(unresolved) > 0 {
+		var sb strings.Builder
+		for _, u := range unresolved {
+			sb.WriteString(fmt.Sprintf("\n  %s: %s", u.target, u.reason))
+		}
+		return nil, fmt.Errorf(
+			"%s: %d unresolved relative link(s):%s",
+			sourceFile,
+			len(unresolved),
+			sb.String(),
+		)
+	}
+
 	return links, nil
 }
 
+func isMarkdownTarget(filename string) bool {
+	if strings.EqualFold(filepath.Ext(filename), ".md") {
+		return true
+	}
+	if decoded, err := url.PathUnescape(filename); err == nil {
+		return strings.EqualFold(filepath.Ext(decoded), ".md")
+	}
+	return false
+}
+
+// resolveLink returns the resolved URL, or an empty string and a reason when
+// the link was left unchanged. Real failures are returned as errors.
 func resolveLink(
 	api *confluence.API,
 	base string,
@@ -85,32 +168,40 @@ func resolveLink(
 	titleFromFilename bool,
 	parents []string,
 	titleAppendGeneratedHash bool,
-) (string, error) {
+) (string, string, error) {
 	var result string
 
 	if len(link.filename) > 0 {
-		filepath := filepath.Join(base, link.filename)
+		path := filepath.Join(base, link.filename)
 
-		log.Tracef(nil, "filepath: %s", filepath)
-		stat, err := os.Stat(filepath)
+		log.Tracef(nil, "filepath: %s", path)
+		stat, err := os.Stat(path)
 		if err != nil {
-			return "", nil
+			// The path may be percent-encoded (e.g. %20 for a space).
+			if decoded, derr := url.PathUnescape(link.filename); derr == nil && decoded != link.filename {
+				path = filepath.Join(base, decoded)
+				log.Tracef(nil, "decoded filepath: %s", path)
+				stat, err = os.Stat(path)
+			}
+		}
+		if err != nil {
+			return "", "file not found: " + path, nil
 		}
 
 		if stat.IsDir() {
-			return "", nil
+			return "", "target is a directory: " + path, nil
 		}
 
-		linkContents, err := os.ReadFile(filepath)
+		linkContents, err := os.ReadFile(path)
 		if err != nil {
-			return "", karma.Format(err, "read file: %s", filepath)
+			return "", "", karma.Format(err, "read file: %s", path)
 		}
 
 		contentType := http.DetectContentType(linkContents)
 		// Check if the MIME type starts with "text/"
 		if !strings.HasPrefix(contentType, "text/") {
-			log.Debugf(nil, "Ignoring link to file %q: detected content type %v", filepath, contentType)
-			return "", nil
+			log.Debugf(nil, "Ignoring link to file %q: detected content type %v", path, contentType)
+			return "", fmt.Sprintf("not a text file (detected %s): %s", contentType, path), nil
 		}
 
 		linkContents = bytes.ReplaceAll(
@@ -121,19 +212,19 @@ func resolveLink(
 
 		// This helps to determine if found link points to file that's
 		// not markdown or have mark required metadata
-		linkMeta, _, err := metadata.ExtractMeta(linkContents, spaceForLinks, titleFromH1, titleFromFilename, filepath, parents, titleAppendGeneratedHash, "", "")
+		linkMeta, _, err := metadata.ExtractMeta(linkContents, spaceForLinks, titleFromH1, titleFromFilename, path, parents, titleAppendGeneratedHash, "", "")
 		if err != nil {
 			log.Errorf(
 				err,
 				"unable to extract metadata from %q; ignoring the relative link",
-				filepath,
+				path,
 			)
 
-			return "", nil
+			return "", fmt.Sprintf("metadata could not be parsed: %s: %v", path, err), nil
 		}
 
 		if linkMeta == nil {
-			return "", nil
+			return "", "target has no mark metadata (no Space/Title or PageID header): " + path, nil
 		}
 
 		log.Tracef(
@@ -148,28 +239,41 @@ func resolveLink(
 			// Linked file has a PageID; generate tiny link directly without API search.
 			result, err = GenerateTinyLink(api.BaseURL, linkMeta.PageID)
 			if err != nil {
-				return "", karma.Format(
+				return "", "", karma.Format(
 					err,
 					"generate tiny link for PageID %s from %s",
 					linkMeta.PageID,
-					filepath,
+					path,
 				)
 			}
 		} else {
+			if linkMeta.Title == "" {
+				// An empty title would make the API return an arbitrary page.
+				return "", "target has no title or PageID: " + path, nil
+			}
+
 			result, err = getConfluenceLink(api, linkMeta.Space, linkMeta.Title)
 			if err != nil {
-				return "", karma.Format(
+				return "", "", karma.Format(
 					err,
 					"find confluence page: %s / %s / %s",
-					filepath,
+					path,
 					linkMeta.Space,
 					linkMeta.Title,
 				)
 			}
+
+			if result == "" {
+				return "", fmt.Sprintf(
+					"page not found in Confluence (space %q, title %q)",
+					linkMeta.Space,
+					linkMeta.Title,
+				), nil
+			}
 		}
 
 		if result == "" {
-			return "", nil
+			return "", "target resolved to an empty link: " + path, nil
 		}
 	}
 
@@ -177,7 +281,7 @@ func resolveLink(
 		result = result + "#" + link.hash
 	}
 
-	return result, nil
+	return result, "", nil
 }
 
 func SubstituteLinks(markdown []byte, links []LinkSubstitution) []byte {
@@ -199,22 +303,18 @@ func SubstituteLinks(markdown []byte, links []LinkSubstitution) []byte {
 }
 
 func parseLinks(markdown string) []markdownLink {
-	// Matches markdown links but not inline images (![ ... ]).
-	// Group 1: full link target (path + optional hash)
-	// Group 2: file path portion
-	// Group 3: hash portion
-	// The leading (?:^|[^!]) anchor prevents matching image syntax without
-	// consuming a character that belongs to a preceding link or word.
-	re := regexp.MustCompile(`(?:^|[^!])\[.+\]\((([^\)#]+)?#?([^\)]+)?)\)`)
-	matches := re.FindAllStringSubmatch(markdown, -1)
+	matches := linkRe.FindAllStringSubmatch(markdown, -1)
 
-	links := make([]markdownLink, len(matches))
-	for i, match := range matches {
-		links[i] = markdownLink{
-			full:     match[1],
-			filename: match[2],
-			hash:     match[3],
+	links := make([]markdownLink, 0, len(matches))
+	for _, match := range matches {
+		if match[1] == "!" || blankLineRe.MatchString(match[2]) {
+			continue
 		}
+		links = append(links, markdownLink{
+			full:     match[3],
+			filename: match[4],
+			hash:     match[5],
+		})
 	}
 
 	return links

@@ -3,9 +3,14 @@ package page
 import (
 	"encoding/base64"
 	"encoding/binary"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/kovetskiy/mark/v16/confluence"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -203,4 +208,222 @@ func TestEncodeTinyLinkIDLargeIDs(t *testing.T) {
 
 	// Verify the result is a valid URL-safe base64-like string
 	assert.Regexp(t, `^[A-Za-z0-9_-]+$`, result)
+}
+
+type fakeConfluence struct {
+	server   *httptest.Server
+	requests []string
+}
+
+func newFakeConfluence(t *testing.T, body string) (*fakeConfluence, *confluence.API) {
+	t.Helper()
+	f := &fakeConfluence{}
+	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.requests = append(f.requests, r.URL.Path+"?"+r.URL.RawQuery)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(f.server.Close)
+	return f, confluence.NewAPI(f.server.URL, "user", "pass", false)
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	assert.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	assert.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+}
+
+const pageIDDoc = "<!-- PageID: 98319 -->\n\n# Page\n"
+
+func TestParseLinksMultiple(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want []string
+	}{
+		{"same line", "[a](a.md) and [b](b.md)", []string{"a.md", "b.md"}},
+		{"table row", "| [a](a.md) | [b](b.md) |", []string{"a.md", "b.md"}},
+		{"adjacent", "[a](a.md)[b](b.md)", []string{"a.md", "b.md"}},
+		{"image skipped", "![i](i.png) [a](a.md)", []string{"a.md"}},
+		{"image only", "![i](i.png)", []string{}},
+		{"percent encoded", "[x](../Dir%20Name/Page.md)", []string{"../Dir%20Name/Page.md"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := []string{}
+			for _, l := range parseLinks(tt.in) {
+				got = append(got, l.full)
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestResolveRelativeLinksPageID(t *testing.T) {
+	tests := []struct {
+		name     string
+		file     string
+		link     string
+		wantTo   string
+		wantFrom string
+	}{
+		{"encoded dir and file", "Dir Name/Page.md", "[x](../Dir%20Name/Page.md)", "/x/D4AB", "../Dir%20Name/Page.md"},
+		{"literal percent in name", "Dir%20Name/Page.md", "[x](../Dir%20Name/Page.md)", "/x/D4AB", "../Dir%20Name/Page.md"},
+		{"encoded file with fragment", "Page Name.md", "[x](../Page%20Name.md#section)", "/x/D4AB#section", "../Page%20Name.md#section"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, filepath.Join(root, tt.file), pageIDDoc)
+			base := filepath.Join(root, "src")
+			assert.NoError(t, os.MkdirAll(base, 0o755))
+			f, api := newFakeConfluence(t, `{}`)
+
+			links, err := ResolveRelativeLinks(api, nil, []byte(tt.link), base, "", false, false, nil, false, "doc.md", true)
+			assert.NoError(t, err)
+			if assert.Len(t, links, 1) {
+				assert.Equal(t, tt.wantFrom, links[0].From)
+				assert.Equal(t, f.server.URL+tt.wantTo, links[0].To)
+			}
+			assert.Empty(t, f.requests)
+		})
+	}
+}
+
+func TestResolveRelativeLinksTwoOnOneLine(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "a.md"), pageIDDoc)
+	writeFile(t, filepath.Join(root, "b.md"), pageIDDoc)
+	_, api := newFakeConfluence(t, `{}`)
+
+	for _, md := range []string{"[a](a.md) and [b](b.md)", "| [a](a.md) | [b](b.md) |", "[a](a.md)[b](b.md)"} {
+		links, err := ResolveRelativeLinks(api, nil, []byte(md), root, "", false, false, nil, false, "doc.md", true)
+		assert.NoError(t, err)
+		assert.Len(t, links, 2, md)
+	}
+}
+
+func TestResolveRelativeLinksNoTitleNoAPICall(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "notes.txt"), "just some text\n")
+	f, api := newFakeConfluence(t, `{"results":[{"id":"123"}],"_links":{"base":"http://x/wiki"}}`)
+
+	links, err := ResolveRelativeLinks(api, nil, []byte("[n](notes.txt)"), root, "SPACE", true, false, nil, false, "doc.md", true)
+	assert.NoError(t, err)
+	assert.Empty(t, links)
+	assert.Empty(t, f.requests)
+}
+
+func TestResolveRelativeLinksMissingMarkdown(t *testing.T) {
+	root := t.TempDir()
+	_, api := newFakeConfluence(t, `{}`)
+	md := []byte("[x](missing.md)")
+
+	links, err := ResolveRelativeLinks(api, nil, md, root, "", false, false, nil, false, "doc.md", false)
+	assert.NoError(t, err)
+	assert.Empty(t, links)
+
+	links, err = ResolveRelativeLinks(api, nil, md, root, "", false, false, nil, false, "doc.md", true)
+	assert.Empty(t, links)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "missing.md")
+		assert.Contains(t, err.Error(), "file not found")
+	}
+
+	_, reason, err := resolveLink(api, root, markdownLink{full: "missing.md", filename: "missing.md"}, "", false, false, nil, false)
+	assert.NoError(t, err)
+	assert.Contains(t, reason, "file not found")
+}
+
+func TestResolveRelativeLinksIgnoredTargets(t *testing.T) {
+	root := t.TempDir()
+	f, api := newFakeConfluence(t, `{}`)
+	md := "![alt](img.png)\n[x](https://example.com/a.md)\n[m](mailto:a@example.com)\n[h](#anchor)\n[p](//example.com/a.md)\n"
+
+	links, err := ResolveRelativeLinks(api, nil, []byte(md), root, "", false, false, nil, false, "doc.md", true)
+	assert.NoError(t, err)
+	assert.Len(t, links, 1) // only the same-page anchor, unchanged as before
+	assert.Equal(t, "#anchor", links[0].From)
+	assert.Empty(t, f.requests)
+}
+
+func TestResolveRelativeLinksNonMarkdownSilent(t *testing.T) {
+	root := t.TempDir()
+	assert.NoError(t, os.Mkdir(filepath.Join(root, "dir"), 0o755))
+	_, api := newFakeConfluence(t, `{}`)
+
+	links, err := ResolveRelativeLinks(api, nil, []byte("[a](nope.txt) [b](dir) [c](nope.html)"), root, "", false, false, nil, false, "doc.md", true)
+	assert.NoError(t, err)
+	assert.Empty(t, links)
+}
+
+func TestResolveRelativeLinksTitleLookup(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "t.md"), "<!-- Space: DOC -->\n<!-- Title: Target -->\n\nbody\n")
+
+	t.Run("found", func(t *testing.T) {
+		f, api := newFakeConfluence(t, `{"results":[{"id":"98319"}],"_links":{"base":"http://wiki.example/wiki"}}`)
+		links, err := ResolveRelativeLinks(api, nil, []byte("[t](t.md)"), root, "", false, false, nil, false, "doc.md", true)
+		assert.NoError(t, err)
+		if assert.Len(t, links, 1) {
+			assert.Equal(t, "http://wiki.example/wiki/x/D4AB", links[0].To)
+		}
+		if assert.NotEmpty(t, f.requests) {
+			assert.Contains(t, f.requests[0], "title=Target")
+		}
+	})
+
+	t.Run("not found", func(t *testing.T) {
+		_, api := newFakeConfluence(t, `{"results":[],"_links":{"base":""}}`)
+		links, err := ResolveRelativeLinks(api, nil, []byte("[t](t.md)"), root, "", false, false, nil, false, "doc.md", false)
+		assert.NoError(t, err)
+		assert.Empty(t, links)
+
+		_, reason, err := resolveLink(api, root, markdownLink{full: "t.md", filename: "t.md"}, "", false, false, nil, false)
+		assert.NoError(t, err)
+		assert.Contains(t, reason, "page not found in Confluence")
+		assert.Contains(t, reason, "Target")
+
+		_, err = ResolveRelativeLinks(api, nil, []byte("[t](t.md)"), root, "", false, false, nil, false, "doc.md", true)
+		assert.Error(t, err)
+	})
+}
+
+func TestParseLinksText(t *testing.T) {
+	tests := []struct {
+		name     string
+		markdown string
+		expected []string
+	}{
+		{"two levels of nested brackets", `[a [b [c]]](x.md)`, []string{"x.md"}},
+		{"nested brackets with trailing text", `[a [b [c] d] e](x.md)`, []string{"x.md"}},
+		{"escaped bracket in text", `[a\]b](x.md)`, []string{"x.md"}},
+		{"image inside link", `[![i](i.png)](p.md)`, []string{"p.md"}},
+		{"text wrapped over one line break", "[a\nb](x.md)", []string{"x.md"}},
+		{"text never spans a blank line", "[a\n\nb](x.md)", nil},
+		{"stray bracket before a later paragraph", "see [note\n\n  \nthen ](x.md) and [b](y.md)", []string{"y.md"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []string
+			for _, link := range parseLinks(tt.markdown) {
+				got = append(got, link.full)
+			}
+			assert.Equal(t, tt.expected, got)
+		})
+	}
+}
+
+func TestResolveRelativeLinksRepeatedTarget(t *testing.T) {
+	dir := t.TempDir()
+
+	_, err := ResolveRelativeLinks(
+		nil, nil,
+		[]byte("[a](missing.md) and again [b](missing.md)"),
+		dir, "", false, false, nil, false,
+		"source.md", true,
+	)
+
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "1 unresolved relative link(s)")
 }

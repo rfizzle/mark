@@ -29,6 +29,12 @@ var Flags = []cli.Flag{
 		Sources: cli.NewValueSourceChain(cli.EnvVar("MARK_CONTINUE_ON_ERROR"), altsrctoml.TOML("continue-on-error", altsrc.NewStringPtrSourcer(&filename))),
 	},
 	&cli.BoolFlag{
+		Name:    "strict-links",
+		Value:   false,
+		Usage:   "fail with an error if a relative link to a markdown file cannot be resolved, instead of only warning.",
+		Sources: cli.NewValueSourceChain(cli.EnvVar("MARK_STRICT_LINKS"), altsrctoml.TOML("strict-links", altsrc.NewStringPtrSourcer(&filename))),
+	},
+	&cli.BoolFlag{
 		Name:    "compile-only",
 		Value:   false,
 		Usage:   "show resulting HTML and don't update Confluence page content.",
