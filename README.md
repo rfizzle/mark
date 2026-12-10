@@ -244,6 +244,17 @@ The key's value must be a string which defines the template's content.
   </tblbox>
 ```
 
+## Relative Links
+
+Links to other markdown files, such as `[text](../other/Page.md#section)`, are
+rewritten to Confluence links. The path is relative to the file containing the
+link. The target is found by its `PageID` header if it has one, otherwise by a
+Space and Title lookup in Confluence. Percent-encoded paths such as `%20` are
+decoded, and the fragment (`#section`) is appended as written.
+
+If a link to a `.md` file cannot be resolved, mark leaves it unchanged and logs a
+warning with the reason. Use `--strict-links` to turn these warnings into errors.
+
 ## Automatic Page Title
 
 If you don't want to specify the page title in the metadata of each file, `mark` provides two ways to set it automatically.
@@ -931,6 +942,7 @@ DESCRIPTION:
 GLOBAL OPTIONS:
    --files string, -f string                use specified markdown file(s) for converting to html. Supports file globbing patterns (needs to be quoted). [$MARK_FILES]
    --continue-on-error                      don't exit if an error occurs while processing a file, continue processing remaining files. [$MARK_CONTINUE_ON_ERROR]
+   --strict-links                           fail with an error if a relative link to a markdown file cannot be resolved, instead of only warning. [$MARK_STRICT_LINKS]
    --compile-only                           show resulting HTML and don't update Confluence page content. [$MARK_COMPILE_ONLY]
    --dry-run                                resolve page and ancestry, show resulting HTML and exit. [$MARK_DRY_RUN]
    --edit-lock, -k                          lock page editing to current user only to prevent accidental manual edits over Confluence Web UI. [$MARK_EDIT_LOCK]
