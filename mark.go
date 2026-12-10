@@ -45,6 +45,7 @@ type Config struct {
 	CompileOnly     bool
 	DryRun          bool
 	ContinueOnError bool
+	StrictLinks     bool
 	CI              bool
 
 	// Page content
@@ -239,6 +240,8 @@ func ProcessFile(file string, api *confluence.API, config Config) (*confluence.P
 		config.TitleFromFilename,
 		config.Parents,
 		config.TitleAppendGeneratedHash,
+		file,
+		config.StrictLinks,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to resolve relative links: %w", err)
