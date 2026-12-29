@@ -148,13 +148,11 @@ func ResolveRelativeLinks(
 }
 
 func isMarkdownTarget(filename string) bool {
-	if strings.EqualFold(filepath.Ext(filename), ".md") {
-		return true
-	}
 	if decoded, err := url.PathUnescape(filename); err == nil {
-		return strings.EqualFold(filepath.Ext(decoded), ".md")
+		filename = decoded
 	}
-	return false
+	ext := filepath.Ext(filename)
+	return strings.EqualFold(ext, ".md") || strings.EqualFold(ext, ".markdown")
 }
 
 // resolveLink returns the resolved URL, or an empty string and a reason when
@@ -204,14 +202,19 @@ func resolveLink(
 			return "", fmt.Sprintf("not a text file (detected %s): %s", contentType, path), nil
 		}
 
+		if !isMarkdownTarget(link.filename) {
+			if !metadata.HasPageHeader(linkContents) {
+				return "", "", nil
+			}
+			titleFromH1, titleFromFilename = false, false
+		}
+
 		linkContents = bytes.ReplaceAll(
 			linkContents,
 			[]byte("\r\n"),
 			[]byte("\n"),
 		)
 
-		// This helps to determine if found link points to file that's
-		// not markdown or have mark required metadata
 		linkMeta, _, err := metadata.ExtractMeta(linkContents, spaceForLinks, titleFromH1, titleFromFilename, path, parents, titleAppendGeneratedHash, "", "")
 		if err != nil {
 			log.Errorf(

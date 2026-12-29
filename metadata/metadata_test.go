@@ -29,6 +29,21 @@ func TestExtractDocumentLeadingH1(t *testing.T) {
 	assert.Equal(t, "a", actual)
 }
 
+func TestExtractDocumentLeadingH1LineStart(t *testing.T) {
+	assert.Empty(t, ExtractDocumentLeadingH1([]byte("color: #f4f5f7\n")))
+	assert.Empty(t, ExtractDocumentLeadingH1([]byte("## Subtitle\n#tag\n")))
+	assert.Equal(t, "Title", ExtractDocumentLeadingH1([]byte("# Title\nBody\n")))
+	assert.Equal(t, "Title", ExtractDocumentLeadingH1([]byte("See #123\n\n# Title")))
+}
+
+func TestHasPageHeader(t *testing.T) {
+	assert.True(t, HasPageHeader([]byte("<!-- PageID: 98319 -->")))
+	assert.True(t, HasPageHeader([]byte("<!-- Space: DOC -->\r\n<!-- title: Example -->\r\n")))
+	assert.False(t, HasPageHeader([]byte("<!-- Title:   -->\n")))
+	assert.False(t, HasPageHeader([]byte("<!-- Space: DOC -->\n\n<!-- Title: Body only -->\n")))
+	assert.False(t, HasPageHeader([]byte("<div><!-- Title: Inline --></div>")))
+}
+
 func TestSetTitleFromFilename(t *testing.T) {
 	t.Run("set title from filename", func(t *testing.T) {
 		meta := &Meta{Title: ""}
