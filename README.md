@@ -246,14 +246,20 @@ The key's value must be a string which defines the template's content.
 
 ## Relative Links
 
-Links to other markdown files, such as `[text](../other/Page.md#section)`, are
-rewritten to Confluence links. The path is relative to the file containing the
-link. The target is found by its `PageID` header if it has one, otherwise by a
-Space and Title lookup in Confluence. Percent-encoded paths such as `%20` are
-decoded, and the fragment (`#section`) is appended as written.
+Mark rewrites links to Markdown files (`.md` or `.markdown`), such as
+`[text](../other/Page.md#section)`, into Confluence links. Other text files
+must start with a metadata block containing an explicit `PageID` or `Title`
+header to be resolved. Mark infers titles from headings or filenames only for
+Markdown targets.
 
-If a link to a `.md` file cannot be resolved, mark leaves it unchanged and logs a
-warning with the reason. Use `--strict-links` to turn these warnings into errors.
+The path is relative to the file containing the link. Mark uses the target's
+`PageID` header when available and otherwise looks up the space and title in
+Confluence. It decodes percent-encoded paths such as `%20` and appends the
+fragment (`#section`) as written.
+
+If a link to a Markdown file cannot be resolved, mark leaves it unchanged and
+logs a warning with the reason. Use `--strict-links` to turn these warnings
+into errors.
 
 ## Automatic Page Title
 

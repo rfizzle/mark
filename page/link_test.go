@@ -269,6 +269,7 @@ func TestResolveRelativeLinksPageID(t *testing.T) {
 		{"encoded dir and file", "Dir Name/Page.md", "[x](../Dir%20Name/Page.md)", "/x/D4AB", "../Dir%20Name/Page.md"},
 		{"literal percent in name", "Dir%20Name/Page.md", "[x](../Dir%20Name/Page.md)", "/x/D4AB", "../Dir%20Name/Page.md"},
 		{"encoded file with fragment", "Page Name.md", "[x](../Page%20Name.md#section)", "/x/D4AB#section", "../Page%20Name.md#section"},
+		{"explicit page in HTML", "page.html", "[x](../page.html)", "/x/D4AB", "../page.html"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -354,6 +355,59 @@ func TestResolveRelativeLinksNonMarkdownSilent(t *testing.T) {
 	links, err := ResolveRelativeLinks(api, nil, []byte("[a](nope.txt) [b](dir) [c](nope.html)"), root, "", false, false, nil, false, "doc.md", true)
 	assert.NoError(t, err)
 	assert.Empty(t, links)
+}
+
+func TestResolveRelativeLinksSkipNonMarkdown(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "dir", "index.html"), "<style>body { color: #f4f5f7; }</style>\n")
+	writeFile(t, filepath.Join(root, "notes.txt"), "# Notes\n")
+	writeFile(t, filepath.Join(root, "data.json"), `{"name":"example"}`)
+	writeFile(t, filepath.Join(root, "extra.txt"), "<!-- Space: DOC -->\n\n# Notes\n")
+	md := []byte("[x](dir/index.html)")
+
+	for _, tt := range []struct {
+		name                 string
+		fromH1, fromFilename bool
+	}{
+		{"no inference", false, false},
+		{"heading", true, false},
+		{"filename", false, true},
+		{"both", true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f, api := newFakeConfluence(t, `{"results":[{"id":"98319"}],"_links":{"base":"http://wiki.example/wiki"}}`)
+			links, err := ResolveRelativeLinks(api, nil, md, root, "DOC", tt.fromH1, tt.fromFilename, nil, false, "doc.md", true)
+			assert.NoError(t, err)
+			assert.Empty(t, links)
+			assert.Empty(t, f.requests)
+
+			for _, target := range []string{"notes.txt", "data.json", "extra.txt"} {
+				resolved, reason, err := resolveLink(api, root, markdownLink{filename: target}, "DOC", tt.fromH1, tt.fromFilename, nil, true)
+				assert.NoError(t, err)
+				assert.Empty(t, resolved)
+				assert.Empty(t, reason)
+			}
+			assert.Empty(t, f.requests)
+		})
+	}
+}
+
+func TestResolveRelativeLinksExplicitTitleAndMarkdown(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "page.html"), "<!-- Space: DOC -->\r\n<!-- Title: Explicit -->\r\n\r\n# Ignore\r\n")
+	writeFile(t, filepath.Join(root, "id.html"), "<!-- PageID: 98319 -->")
+	writeFile(t, filepath.Join(root, "Page.MARKDOWN"), "# Inferred\n")
+	f, api := newFakeConfluence(t, `{"results":[{"id":"98319"}],"_links":{"base":"http://wiki.example/wiki"}}`)
+
+	links, err := ResolveRelativeLinks(api, nil, []byte("[a](page.html) [b](Page%2EMARKDOWN) [c](id.html)"), root, "DOC", true, true, nil, false, "doc.md", true)
+	assert.NoError(t, err)
+	if assert.Len(t, links, 3) {
+		assert.Equal(t, f.server.URL+"/x/D4AB", links[2].To)
+	}
+	if assert.Len(t, f.requests, 2) {
+		assert.Contains(t, f.requests[0], "title=Explicit")
+		assert.Contains(t, f.requests[1], "title=Inferred")
+	}
 }
 
 func TestResolveRelativeLinksTitleLookup(t *testing.T) {

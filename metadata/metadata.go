@@ -55,7 +55,27 @@ const (
 var (
 	reHeaderPatternV2    = regexp.MustCompile(`<!--\s*([^:]+):\s*(.*)\s*-->`)
 	reHeaderPatternMacro = regexp.MustCompile(`<!-- Macro: .*`)
+	reLeadingH1          = regexp.MustCompile(`(?m)^#[ \t]+([^\r\n]*)`)
 )
+
+// HasPageHeader reports whether the leading metadata block explicitly
+// identifies a page, without inferring a title from the document or its name.
+func HasPageHeader(data []byte) bool {
+	for line := range bytes.Lines(data) {
+		if !bytes.HasPrefix(bytes.TrimSpace(line), []byte("<!--")) {
+			break
+		}
+		matches := reHeaderPatternV2.FindSubmatch(line)
+		if matches == nil {
+			break
+		}
+		header := string(matches[1])
+		if (strings.EqualFold(header, HeaderTitle) || strings.EqualFold(header, HeaderPageID)) && len(bytes.TrimSpace(matches[2])) > 0 {
+			return true
+		}
+	}
+	return false
+}
 
 func ExtractMeta(data []byte, spaceFromCli string, titleFromH1 bool, titleFromFilename bool, filename string, parents []string, titleAppendGeneratedHash bool, defaultContentAppearance string, folderFromCli string) (*Meta, []byte, error) {
 	var (
@@ -82,7 +102,7 @@ func ExtractMeta(data []byte, spaceFromCli string, titleFromH1 bool, titleFromFi
 
 		if meta == nil {
 			meta = &Meta{}
-			meta.Type = "page"                                  // Default if not specified
+			meta.Type = "page" // Default if not specified
 		}
 
 		header := cases.Title(language.English).String(matches[1])
@@ -218,7 +238,8 @@ func ExtractMeta(data []byte, spaceFromCli string, titleFromH1 bool, titleFromFi
 	// Remove trailing spaces from title
 	meta.Title = strings.Trim(meta.Title, " ")
 	meta.Space = strings.Trim(meta.Space, " ")
-	return meta, data[offset:], nil
+	// The final line may not have a newline for the scanner to consume.
+	return meta, data[min(offset, len(data)):], nil
 }
 
 func setTitleFromFilename(meta *Meta, filename string) {
@@ -231,11 +252,9 @@ func setTitleFromFilename(meta *Meta, filename string) {
 
 // ExtractDocumentLeadingH1 will extract leading H1 heading
 func ExtractDocumentLeadingH1(markdown []byte) string {
-	h1 := regexp.MustCompile(`#[^#]\s*(.*)\s*\n`)
-	groups := h1.FindSubmatch(markdown)
+	groups := reLeadingH1.FindSubmatch(markdown)
 	if groups == nil {
 		return ""
-	} else {
-		return string(groups[1])
 	}
+	return string(groups[1])
 }
